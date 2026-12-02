@@ -1,6 +1,8 @@
 import asyncio
 import csv
 import logging
+import os
+import secrets
 import math
 import time
 
@@ -12,7 +14,7 @@ from threading import RLock
 from typing import List, Optional
 from uuid import uuid4
 
-from fastapi import FastAPI, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -726,7 +728,27 @@ def root():
 # 16. OPTIMIZED BATCH RFID ENDPOINT
 # ============================================================
 
-@app.post("/api/rfid/tag-batch")
+def require_rfid_api_key(
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key")
+):
+    # Local development remains compatible when no key is configured.
+    # Cloud ingestion fails closed even when the secret is missing.
+    expected = os.environ.get("AURELLE_RFID_API_KEY", "").strip()
+    required = (
+        os.environ.get("RENDER", "").lower() == "true"
+        or os.environ.get("AURELLE_REQUIRE_API_KEY", "").lower() == "true"
+    )
+    if not expected:
+        if required:
+            raise HTTPException(status_code=503, detail="RFID ingestion key not configured")
+        return
+    if not x_api_key or not secrets.compare_digest(
+        x_api_key.encode("utf-8"), expected.encode("utf-8")
+    ):
+        raise HTTPException(status_code=401, detail="Invalid or missing RFID API key")
+
+
+@app.post("/api/rfid/tag-batch", dependencies=[Depends(require_rfid_api_key)])
 def receive_batch(batch: RFIDBatch):
 
     with lock:
@@ -767,7 +789,7 @@ def receive_batch(batch: RFIDBatch):
 # 17. ORIGINAL SINGLE RFID EVENT ENDPOINT
 # ============================================================
 
-@app.post("/api/rfid/tag-event")
+@app.post("/api/rfid/tag-event", dependencies=[Depends(require_rfid_api_key)])
 def receive_tag(event: RFIDTagEvent):
 
     with lock:

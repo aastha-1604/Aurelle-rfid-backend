@@ -21,6 +21,14 @@ namespace RFIDBridge
         private const string ApiUrl =
             "http://127.0.0.1:8001/api/rfid/tag-batch";
 
+        private const string CloudApiUrl =
+            "https://aurelle-rfid-backend.onrender.com/api/rfid/tag-batch";
+
+        private static readonly string CloudApiKey =
+            (Environment.GetEnvironmentVariable("AURELLE_RFID_API_KEY") ?? "").Trim();
+
+        private static bool CloudEnabled { get { return CloudApiKey.Length > 0; } }
+
         private const string ReaderId = "READER_001";
 
         private const int BatchIntervalMs = 150;
@@ -46,11 +54,25 @@ namespace RFIDBridge
                 Timeout = TimeSpan.FromMilliseconds(1000)
             };
 
+        // Separate transport: cloud timeouts cannot block local HTTP requests.
+        private static readonly HttpClient cloudClient = new HttpClient(
+            new HttpClientHandler { AllowAutoRedirect = false })
+        {
+            Timeout = TimeSpan.FromMilliseconds(1000)
+        };
+
         private static readonly object queueLock =
             new object();
 
         private static readonly Queue<Observation> queue =
             new Queue<Observation>();
+
+        private static readonly Queue<Observation> cloudQueue = new Queue<Observation>();
+        private static long cloudDropped = 0;
+        private static long cloudBatches = 0;
+        private static long cloudErrors = 0;
+        private static long cloudAckMs = 0;
+        private static string cloudLastError = "None";
 
         private static readonly CancellationTokenSource stop =
             new CancellationTokenSource();
@@ -124,6 +146,9 @@ namespace RFIDBridge
             Console.WriteLine("Reader IP: " + ReaderIp);
 
             Console.WriteLine("API: " + ApiUrl);
+            Console.WriteLine(CloudEnabled
+                ? "Cloud API: " + CloudApiUrl
+                : "Cloud disabled: AURELLE_RFID_API_KEY not set (local only).");
 
             try
             {
@@ -205,6 +230,7 @@ namespace RFIDBridge
                 }
 
                 httpClient.Dispose();
+                cloudClient.Dispose();
 
                 stop.Dispose();
             }
@@ -330,6 +356,7 @@ namespace RFIDBridge
         private static void RunInventoryMode()
         {
             Task sender = null;
+            Task cloudSender = null;
 
             bool startAttempted = false;
 
@@ -357,6 +384,8 @@ namespace RFIDBridge
                 sender = Task.Run(
                     () => SendBatchLoopAsync(stop.Token)
                 );
+                if (CloudEnabled)
+                    cloudSender = Task.Run(() => SendCloudLoopAsync(stop.Token));
 
                 Console.WriteLine();
 
@@ -433,8 +462,16 @@ namespace RFIDBridge
                     }
                 }
 
+                if (cloudSender != null)
+                {
+                    try { cloudSender.GetAwaiter().GetResult(); }
+                    catch (Exception ex) { Console.WriteLine("Cloud sender stopped: " + ex.Message); }
+                }
+
                 lock (queueLock)
                 {
+                    Interlocked.Add(ref cloudDropped, cloudQueue.Count);
+                    cloudQueue.Clear();
                     Interlocked.Add(
                         ref dropped,
                         queue.Count
@@ -451,6 +488,9 @@ namespace RFIDBridge
                         .GetAwaiter()
                         .GetResult();
                 }
+
+                if (cloudSender != null)
+                    SendCloudOfflineAsync().GetAwaiter().GetResult();
 
                 PrintStats();
 
@@ -611,6 +651,15 @@ namespace RFIDBridge
                         }
 
                         queue.Enqueue(observation);
+                        if (CloudEnabled)
+                        {
+                            if (cloudQueue.Count >= QueueCapacity)
+                            {
+                                cloudQueue.Dequeue();
+                                Interlocked.Increment(ref cloudDropped);
+                            }
+                            cloudQueue.Enqueue(observation);
+                        }
                     }
                     catch (Exception ex)
                     {
@@ -889,6 +938,94 @@ namespace RFIDBridge
         // 10. SEND OFFLINE STATUS
         // =====================================================
 
+        // Cloud batches and heartbeats are independent of the local sender.
+        private static List<Observation> GetNextCloudBatch()
+        {
+            var batch = new List<Observation>();
+            lock (queueLock)
+            {
+                while (cloudQueue.Count > 0 && batch.Count < MaxBatchSize)
+                {
+                    Observation observation = cloudQueue.Dequeue();
+                    if (AgeMs(observation) > MaxObservationAgeMs)
+                        Interlocked.Increment(ref cloudDropped);
+                    else
+                        batch.Add(observation);
+                }
+            }
+            return batch;
+        }
+
+        private static async Task SendCloudLoopAsync(CancellationToken token)
+        {
+            long previousDropped = 0;
+            long previousInvalid = 0;
+            bool previousFailure = false;
+            try
+            {
+                while (!token.IsCancellationRequested)
+                {
+                    await Task.Delay(BatchIntervalMs, token).ConfigureAwait(false);
+                    var batch = GetNextCloudBatch();
+                    long currentDropped = Interlocked.Read(ref cloudDropped);
+                    long currentInvalid = Interlocked.Read(ref invalid);
+                    bool readerHealthy = Volatile.Read(ref readerFault) == 0;
+                    bool transportHealthy = !previousFailure
+                        && currentDropped == previousDropped
+                        && currentInvalid == previousInvalid;
+                    string json = BuildBatchJson(batch, readerHealthy, transportHealthy);
+                    var timer = Stopwatch.StartNew();
+                    try
+                    {
+                        await PostCloudAsync(json, token).ConfigureAwait(false);
+                        Interlocked.Increment(ref cloudBatches);
+                        Interlocked.Exchange(ref cloudAckMs, timer.ElapsedMilliseconds);
+                        previousDropped = currentDropped;
+                        previousInvalid = currentInvalid;
+                        previousFailure = false;
+                        Volatile.Write(ref cloudLastError, "None");
+                    }
+                    catch (Exception ex)
+                    {
+                        Interlocked.Add(ref cloudDropped, batch.Count);
+                        if (token.IsCancellationRequested) break;
+                        Interlocked.Increment(ref cloudErrors);
+                        previousFailure = true;
+                        Volatile.Write(ref cloudLastError, ex.Message);
+                    }
+                }
+            }
+            catch (OperationCanceledException) { }
+        }
+
+        private static async Task PostCloudAsync(string json, CancellationToken token)
+        {
+            using (var request = new HttpRequestMessage(HttpMethod.Post, CloudApiUrl))
+            {
+                request.Headers.Add("X-API-Key", CloudApiKey);
+                request.Content = new StringContent(json, Encoding.UTF8, "application/json");
+                using (var response = await cloudClient.SendAsync(request, token).ConfigureAwait(false))
+                {
+                    if (!response.IsSuccessStatusCode)
+                        throw new HttpRequestException("Cloud HTTP " + (int)response.StatusCode);
+                }
+            }
+        }
+
+        private static async Task SendCloudOfflineAsync()
+        {
+            try
+            {
+                await PostCloudAsync(BuildBatchJson(new List<Observation>(), false, false),
+                    CancellationToken.None).ConfigureAwait(false);
+                Console.WriteLine("Cloud backend notified: Reader offline.");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("Cloud offline notification error: " + ex.Message);
+            }
+        }
+
         private static async Task SendOfflineAsync()
         {
             try
@@ -1105,6 +1242,16 @@ namespace RFIDBridge
                 "READER_OK="
                 + (Volatile.Read(ref readerFault) == 0)
             );
+
+            if (CloudEnabled)
+            {
+                Console.WriteLine("CLOUD_BATCHES=" + Interlocked.Read(ref cloudBatches)
+                    + " | CLOUD_ERRORS=" + Interlocked.Read(ref cloudErrors)
+                    + " | CLOUD_DROPPED=" + Interlocked.Read(ref cloudDropped)
+                    + " | CLOUD_ACK_MS=" + Interlocked.Read(ref cloudAckMs));
+                string cloudError = Volatile.Read(ref cloudLastError);
+                if (cloudError != "None") Console.WriteLine("Cloud error: " + cloudError);
+            }
 
             string error =
                 Volatile.Read(ref lastError);
