@@ -1,0 +1,16 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+.vs/
+bin/
+obj/
+node_modules/
+.env
+.env.*
+*.log
+*.dll
+*.exe
+*.zip
+data/rfid_events.csv
+ML/data/rtls_live.json

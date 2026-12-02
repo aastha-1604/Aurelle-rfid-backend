@@ -1,0 +1,110 @@
+{
+  "observations": 19944,
+  "tags": 25,
+  "sessions": 55,
+  "captures": 220,
+  "windows": 1537,
+  "window_seconds": 3.0,
+  "minimum_reads": 3,
+  "evaluation": "Two-fold session-disjoint validation on known tags; model selection on same folds; no independent multi-tag test.",
+  "selected_model": "tag_specific_SVM_regularized",
+  "global_model": "global_RandomForest",
+  "tag_specific_model": "tag_specific_SVM_regularized",
+  "models": {
+    "global_KNN": {
+      "window_accuracy": 0.594014313597918,
+      "macro_f1": 0.5903580576555709,
+      "capture_vote_accuracy": 0.6636363636363637
+    },
+    "global_SVM": {
+      "window_accuracy": 0.6089785296031229,
+      "macro_f1": 0.6014094898943585,
+      "capture_vote_accuracy": 0.6454545454545455
+    },
+    "global_SVM_regularized": {
+      "window_accuracy": 0.5933636955107352,
+      "macro_f1": 0.5780323463360874,
+      "capture_vote_accuracy": 0.6181818181818182
+    },
+    "global_RandomForest": {
+      "window_accuracy": 0.6109303838646715,
+      "macro_f1": 0.6067451384216067,
+      "capture_vote_accuracy": 0.6545454545454545
+    },
+    "global_XGBoost": {
+      "window_accuracy": 0.5842550422901757,
+      "macro_f1": 0.5805294759598792,
+      "capture_vote_accuracy": 0.6227272727272727
+    },
+    "global_Centroid": {
+      "window_accuracy": 0.4892648015614834,
+      "macro_f1": 0.47180116130777794,
+      "capture_vote_accuracy": 0.509090909090909
+    },
+    "tag_specific_KNN": {
+      "window_accuracy": 0.6525699414443722,
+      "macro_f1": 0.6480118079584138,
+      "capture_vote_accuracy": 0.7181818181818181
+    },
+    "tag_specific_SVM": {
+      "window_accuracy": 0.6343526350032531,
+      "macro_f1": 0.6254504329944507,
+      "capture_vote_accuracy": 0.6727272727272727
+    },
+    "tag_specific_SVM_regularized": {
+      "window_accuracy": 0.6538711776187378,
+      "macro_f1": 0.6481445620746524,
+      "capture_vote_accuracy": 0.7090909090909091
+    },
+    "tag_specific_Centroid": {
+      "window_accuracy": 0.649316851008458,
+      "macro_f1": 0.6449562196828268,
+      "capture_vote_accuracy": 0.7090909090909091
+    }
+  },
+  "selected_classification_report": {
+    "EAST": {
+      "precision": 0.596551724137931,
+      "recall": 0.44935064935064933,
+      "f1-score": 0.5125925925925926,
+      "support": 385.0
+    },
+    "NORTH": {
+      "precision": 0.7888349514563107,
+      "recall": 0.8441558441558441,
+      "f1-score": 0.8155583437892095,
+      "support": 385.0
+    },
+    "SOUTH": {
+      "precision": 0.6351039260969977,
+      "recall": 0.7198952879581152,
+      "f1-score": 0.6748466257668712,
+      "support": 382.0
+    },
+    "WEST": {
+      "precision": 0.5771144278606966,
+      "recall": 0.6025974025974026,
+      "f1-score": 0.5895806861499364,
+      "support": 385.0
+    },
+    "accuracy": 0.6538711776187378,
+    "macro avg": {
+      "precision": 0.649401257387984,
+      "recall": 0.6539997960155028,
+      "f1-score": 0.6481445620746524,
+      "support": 1537.0
+    },
+    "weighted avg": {
+      "precision": 0.649429163694993,
+      "recall": 0.6538711776187378,
+      "f1-score": 0.6480924435378426,
+      "support": 1537.0
+    }
+  },
+  "versions": {
+    "python": "3.12.10",
+    "sklearn": "1.9.1",
+    "xgboost": "3.4.1",
+    "numpy": "2.5.3"
+  }
+}
