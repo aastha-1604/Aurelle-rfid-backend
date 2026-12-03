@@ -10,7 +10,8 @@ import os
 from pathlib import Path
 import tempfile
 import time
-from urllib.request import urlopen
+from threading import Thread, Condition
+from urllib.request import Request, urlopen
 
 import joblib
 import numpy as np
@@ -30,6 +31,49 @@ ZONE_HOLD_SECONDS = 8.0
 ZONES = {'NORTH', 'SOUTH', 'EAST', 'WEST'}
 
 
+
+class CloudPublisher:
+    """Send only the latest pending snapshot; never block RFID polling."""
+    def __init__(self, base, key):
+        self.url = base.rstrip('/') + '/api/rtls/snapshot'
+        self.key = key
+        self.condition = Condition()
+        self.pending = None
+        self.stopping = False
+        self.worker = Thread(target=self.run, daemon=True)
+        self.worker.start()
+
+    def submit(self, data):
+        with self.condition:
+            self.pending = json.dumps(data, allow_nan=False).encode('utf-8')
+            self.condition.notify()
+
+    def run(self):
+        while True:
+            with self.condition:
+                self.condition.wait_for(lambda: self.pending is not None or self.stopping)
+                if self.pending is None:
+                    return
+                body, self.pending = self.pending, None
+            try:
+                request = Request(self.url, data=body, method='POST', headers={
+                    'Content-Type': 'application/json', 'X-RTLS-Key': self.key})
+                with urlopen(request, timeout=3) as response:
+                    response.read()
+                print('Cloud RTLS snapshot published', flush=True)
+            except (OSError, ValueError) as error:
+                print(f'Cloud publish failed: {error}', flush=True)
+
+    def close(self):
+        with self.condition:
+            self.stopping = True
+            self.condition.notify()
+        self.worker.join(timeout=7)
+
+
+cloud_publisher = None
+
+
 def publish_snapshot(items, window_seconds, status='live'):
     SNAPSHOT_PATH.parent.mkdir(parents=True, exist_ok=True)
     data = {'status': status, 'updated_at': datetime.now(timezone.utc).isoformat(),
@@ -44,6 +88,8 @@ def publish_snapshot(items, window_seconds, status='live'):
     finally:
         if tmp is not None and os.path.exists(tmp):
             os.unlink(tmp)
+    if cloud_publisher is not None:
+        cloud_publisher.submit(data)
 
 
 class ZonePredictor:
@@ -239,15 +285,23 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--model', type=Path, default=MODEL_PATH)
     parser.add_argument('--api', default='http://127.0.0.1:8001')
+    parser.add_argument('--publish-url', help='HTTPS backend base URL for live snapshots')
     parser.add_argument('--min-score', type=float, default=0.45)
     parser.add_argument('--presence-seconds', type=float, default=4.0)
     args = parser.parse_args()
     if not 0 <= args.min_score <= 1 or not np.isfinite(args.presence_seconds) or args.presence_seconds <= 0:
         parser.error('Score must be 0–1 and presence seconds must be positive and finite')
     predictor = ZonePredictor(args.model, args.min_score)
+    if args.publish_url:
+        key = os.environ.get('RTLS_PUBLISH_KEY', '').strip()
+        if not key or not args.publish_url.startswith('https://'):
+            parser.error('--publish-url requires HTTPS and RTLS_PUBLISH_KEY in your environment')
+        cloud_publisher = CloudPublisher(args.publish_url, key)
     try:
         run_live(predictor, args.api, args.presence_seconds)
     except KeyboardInterrupt:
         print('\nLive RTLS stopped.')
     finally:
         publish_snapshot([], predictor.window_seconds, 'offline')
+        if cloud_publisher is not None:
+            cloud_publisher.close()
